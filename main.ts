@@ -31,7 +31,11 @@ const MAX_WEIGHT = 0.24; // per-symbol cap, fraction of equity (cap is 25%)
 const STOP_LOSS = 0.06; // exit a position down this much from cost
 const COOLDOWN_BARS = 12; // bars a stopped symbol sits out
 const MIN_TRADE_USD = 25;
-const MAX_SLIPPAGE_BPS = 300;
+// 100 bps past the reference price, matching the house baselines: orders
+// fill at the next bar's open, and a 300 bps cap would still fill after a
+// 3% adverse gap. A refused stop-loss is retried on the next bar (the stop
+// pass runs every bar), so the tighter cap does not trap a losing position.
+const MAX_SLIPPAGE_BPS = 100;
 
 type Order =
   | { side: "buy"; client_id: string; symbol: string;
@@ -154,9 +158,15 @@ function targetWeights(): Map<string, number> {
   const picks = scored.slice(0, MAX_POSITIONS);
   if (picks.length === 0) {
     // Nothing trends up: keep a small liquid probe rather than full cash,
-    // so a broad recovery is not missed entirely.
-    if (symbols.includes("SOL")) targets.set("SOL", 0.18);
-    if (symbols.includes("WETH")) targets.set("WETH", 0.1);
+    // so a broad recovery is not missed entirely. Kept at 19% total (was
+    // 28%): in a falling final window the probe is the main bleed versus
+    // cash, while 19% still participates in a snap-back. A symbol in
+    // stop-loss cooldown is not re-probed -- the cooldown must bind the
+    // fallback too, or a stopped position is bought straight back.
+    const cooling = (sym: string): boolean =>
+      barIndex < (cooldownUntil.get(sym) ?? 0);
+    if (symbols.includes("SOL") && !cooling("SOL")) targets.set("SOL", 0.12);
+    if (symbols.includes("WETH") && !cooling("WETH")) targets.set("WETH", 0.07);
     return targets;
   }
   const totalScore = picks.reduce((s, p) => s + p.score, 0);
