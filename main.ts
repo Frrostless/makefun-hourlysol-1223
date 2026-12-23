@@ -30,6 +30,7 @@ const cooldownUntil = new Map<string, number>();
 let barIndex = 0;
 let cash = 10000;
 let equity = 10000;
+let peakEquity = 0;
 const held = new Map<string, number>(); // symbol -> qty (harness-reported)
 const costBasis = new Map<string, number>(); // symbol -> avg cost
 
@@ -139,8 +140,20 @@ function targetWeights(): Map<string, number> {
     return targets;
   }
   const totalScore = picks.reduce((s, p) => s + p.score, 0);
+  // Breadth: share of symbols above their EMA12 scales total exposure, so
+  // a lone riser in a falling market gets a smaller book than a broad rally.
+  let above = 0;
+  let seen = 0;
+  for (const sym of SYMBOLS) {
+    const closes = history.get(sym);
+    if (!closes || closes.length < 8) continue;
+    seen += 1;
+    if (closes[closes.length - 1] > (ema12.get(sym) ?? 0)) above += 1;
+  }
+  const breadth = seen ? above / seen : 0.5;
+  const exposure = 0.45 + 0.55 * breadth;
   for (const p of picks) {
-    const w = Math.min(MAX_WEIGHT, (0.72 * p.score) / totalScore);
+    const w = Math.min(MAX_WEIGHT, (0.72 * exposure * p.score) / totalScore);
     targets.set(p.sym, w);
   }
   return targets;
@@ -173,6 +186,14 @@ function decide(): Order[] {
   const targets = targetWeights();
   const equityNow = equity > 0 ? equity : cash;
   if (equityNow <= 0) return orders;
+  // Drawdown brake: past 8% off the equity peak, halve every target;
+  // past 14%, fall back to probe size only.
+  peakEquity = Math.max(peakEquity, equityNow);
+  const drawdown = peakEquity > 0 ? 1 - equityNow / peakEquity : 0;
+  const brake = drawdown > 0.14 ? 0.25 : drawdown > 0.08 ? 0.5 : 1;
+  if (brake < 1) {
+    for (const [sym, w] of targets) targets.set(sym, w * brake);
+  }
 
   // Sells first so buys can reuse the freed cash at the next open.
   const buys: Order[] = [];

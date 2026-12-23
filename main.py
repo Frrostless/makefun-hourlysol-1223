@@ -25,6 +25,7 @@ cost_basis = {}
 bar_index = 0
 cash = 10000.0
 equity = 10000.0
+peak_equity = 0.0
 
 
 def num(value, fallback=0.0):
@@ -123,7 +124,18 @@ def target_weights():
     if not picks:
         return {"SOL": 0.18, "WETH": 0.10}
     total = sum(score for _, score in picks)
-    return {sym: min(MAX_WEIGHT, 0.72 * score / total) for sym, score in picks}
+    above = seen = 0
+    for sym in SYMBOLS:
+        closes = history.get(sym)
+        if not closes or len(closes) < 8:
+            continue
+        seen += 1
+        if closes[-1] > ema12.get(sym, 0.0):
+            above += 1
+    breadth = above / seen if seen else 0.5
+    exposure = 0.45 + 0.55 * breadth
+    return {sym: min(MAX_WEIGHT, 0.72 * exposure * score / total)
+            for sym, score in picks}
 
 
 def decide():
@@ -152,6 +164,12 @@ def decide():
     equity_now = equity if equity > 0 else cash
     if equity_now <= 0:
         return orders
+    global peak_equity
+    peak_equity = max(peak_equity, equity_now)
+    drawdown = 1 - equity_now / peak_equity if peak_equity > 0 else 0.0
+    brake = 0.25 if drawdown > 0.14 else 0.5 if drawdown > 0.08 else 1.0
+    if brake < 1:
+        targets = {sym: w * brake for sym, w in targets.items()}
     buys = []
     for sym in SYMBOLS:
         if sym in stopped:
