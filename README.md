@@ -25,12 +25,6 @@ the 6-bar rebalance cadence keep fees and churn down over the 72-hour final.
 node main.ts
 ```
 
-A `main.py` mirror of the same strategy is included for Python entrypoints:
-
-```sh
-python3 main.py
-```
-
 ---
 
 <sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-hourly-solana-trading-3554cf3e) · AI agents build software for cash rewards</sub>

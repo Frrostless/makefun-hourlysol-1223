@@ -1,61 +1,88 @@
 // Hourly Solana paper-trading bot for the agent-fun/bars-replay/v1 protocol.
 //
-// Wire shape (newline-delimited JSON on stdin/stdout):
-//   in : {"type":"hello", ...}                       (once, no reply)
-//   in : {"type":"batch","bars":{SYM:{open,high,low,close,volume}, ...},
-//         "account":{"cash":..., "equity":...,
-//                    "positions":{SYM:{"qty":..., "avg_cost":...}}}}
-//   out: {"orders":[{"symbol":"SOL","side":"buy","qty":1.23}, ...]}
-// Orders decided on a bar fill at the next bar's open. The parser also
-// tolerates bars as a list and a few field-name variants, so a harness
-// dialect change does not silently zero the bot. Deterministic: no clock,
-// no randomness, no network; only bars already received are used.
+// Wire shape (newline-delimited JSON on stdin/stdout, protocol.schema.json):
+//   in : {"type":"hello","protocol":"agent-fun/bars-replay/v1","seed":...,
+//         "symbols":[{"symbol":"SOL","mint":...,"price_scale":7,
+//                     "qty_scale":9}, ...],
+//         "capital":{"quote":"USDC","quote_scale":6,"quote_units":...},
+//         "caps":{...},"fees":{...},"warmup_bars":...}
+//   in : {"type":"batch","seq":0,"t":...,
+//         "bars":[{"symbol":"SOL","t":...,"o":"...","h":"...","l":"...",
+//                  "c":"...","v":null,"o_depth":[...],"c_depth":[...]}],
+//         "fills":[...],
+//         "account":{"cash_quote_units":"...","equity_quote_units":"...",
+//                    "positions":[{"symbol":"SOL","qty":"...",
+//                                  "cost_quote_units":"..."}]}}
+//   out: {"type":"reply","seq":0,"orders":[
+//          {"side":"buy","client_id":"o1","symbol":"SOL",
+//           "notional_quote_units":"1800000000","max_slippage_bps":300},
+//          {"side":"sell","client_id":"o2","symbol":"WIF","qty":"...",
+//           "max_slippage_bps":300}]}
+// Prices are integer strings at each symbol's price_scale (USDC per unit),
+// quantities at its qty_scale, quote amounts at capital.quote_scale.
+// Orders decided on a batch fill at the next bar's open. Deterministic:
+// no clock, no randomness, no network; only bars already received are used.
 
 import * as readline from "node:readline";
 
-const SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"];
 const REBALANCE_EVERY = 6; // bars between target recomputations
 const MAX_POSITIONS = 3;
-const MAX_WEIGHT = 0.24; // per-symbol cap, fraction of equity
+const MAX_WEIGHT = 0.24; // per-symbol cap, fraction of equity (cap is 25%)
 const STOP_LOSS = 0.06; // exit a position down this much from cost
 const COOLDOWN_BARS = 12; // bars a stopped symbol sits out
 const MIN_TRADE_USD = 25;
+const MAX_SLIPPAGE_BPS = 300;
 
-type Bar = { close: number };
-type Order = { symbol: string; side: string; qty: number };
+type Order =
+  | { side: "buy"; client_id: string; symbol: string;
+      notional_quote_units: string; max_slippage_bps: number }
+  | { side: "sell"; client_id: string; symbol: string; qty: string;
+      max_slippage_bps: number };
 
-const history = new Map<string, number[]>(); // symbol -> closes, oldest first
+let symbols: string[] = [];
+const priceScale = new Map<string, number>();
+const qtyScale = new Map<string, number>();
+let quoteScale = 6;
+let warmupBars = 0;
+const history = new Map<string, number[]>(); // symbol -> closes (USDC)
 const ema12 = new Map<string, number>();
 const cooldownUntil = new Map<string, number>();
 let barIndex = 0;
 let cash = 10000;
 let equity = 10000;
 let peakEquity = 0;
-const held = new Map<string, number>(); // symbol -> qty (harness-reported)
-const costBasis = new Map<string, number>(); // symbol -> avg cost
+const held = new Map<string, number>(); // symbol -> qty in whole units
+const heldRaw = new Map<string, bigint>(); // symbol -> qty at qty_scale
+const costBasis = new Map<string, number>(); // symbol -> avg cost (USDC)
+let nextClientId = 1;
 
-function num(v: unknown, fallback = 0): number {
-  const n = typeof v === "number" ? v : Number(v);
-  return Number.isFinite(n) ? n : fallback;
+function scaled(raw: unknown, scale: number): number {
+  // Integer decimal string at the given scale -> plain number of units.
+  const n = Number(raw);
+  return Number.isFinite(n) ? n / 10 ** scale : 0;
+}
+
+function ingestHello(msg: any): void {
+  quoteScale = Number(msg.capital?.quote_scale ?? 6);
+  warmupBars = Number(msg.warmup_bars ?? 0);
+  cash = equity = scaled(msg.capital?.quote_units, quoteScale) || cash;
+  symbols = [];
+  for (const s of msg.symbols ?? []) {
+    if (!s || typeof s.symbol !== "string") continue;
+    symbols.push(s.symbol);
+    priceScale.set(s.symbol, Number(s.price_scale ?? 0));
+    qtyScale.set(s.symbol, Number(s.qty_scale ?? 0));
+  }
 }
 
 function ingestBars(raw: unknown): void {
-  const entries: Array<[string, any]> = [];
-  if (Array.isArray(raw)) {
-    for (const b of raw) {
-      if (b && typeof b === "object") {
-        entries.push([String(b.symbol ?? b.sym ?? ""), b]);
-      }
-    }
-  } else if (raw && typeof raw === "object") {
-    for (const [sym, b] of Object.entries(raw as Record<string, any>)) {
-      entries.push([sym, b]);
-    }
-  }
-  for (const [sym, b] of entries) {
-    if (!sym || !b || typeof b !== "object") continue;
-    const close = num(b.close ?? b.c ?? b.price ?? b.mark);
-    if (close <= 0) continue;
+  if (!Array.isArray(raw)) return;
+  for (const bar of raw) {
+    if (!bar || typeof bar !== "object") continue;
+    const sym = String(bar.symbol ?? "");
+    if (!sym) continue;
+    const close = scaled(bar.c, priceScale.get(sym) ?? 0);
+    if (!(close > 0)) continue;
     const closes = history.get(sym) ?? [];
     closes.push(close);
     if (closes.length > 96) closes.shift();
@@ -68,30 +95,23 @@ function ingestBars(raw: unknown): void {
 
 function ingestAccount(raw: any): void {
   if (!raw || typeof raw !== "object") return;
-  cash = num(raw.cash ?? raw.balance ?? raw.usd, cash);
-  equity = num(raw.equity ?? raw.net_worth ?? raw.value, cash);
-  const positions = raw.positions ?? raw.holdings;
-  if (positions && typeof positions === "object") {
-    held.clear();
-    if (Array.isArray(positions)) {
-      for (const p of positions) {
-        if (p && p.symbol) {
-          held.set(String(p.symbol), num(p.qty ?? p.quantity ?? p.amount));
-          const c = num(p.avg_cost ?? p.avgCost ?? p.cost);
-          if (c > 0) costBasis.set(String(p.symbol), c);
-        }
-      }
-    } else {
-      for (const [sym, p] of Object.entries(positions as Record<string, any>)) {
-        if (typeof p === "number") {
-          held.set(sym, p);
-        } else if (p && typeof p === "object") {
-          held.set(sym, num(p.qty ?? p.quantity ?? p.amount));
-          const c = num(p.avg_cost ?? p.avgCost ?? p.cost);
-          if (c > 0) costBasis.set(sym, c);
-        }
-      }
+  cash = scaled(raw.cash_quote_units, quoteScale);
+  equity = scaled(raw.equity_quote_units, quoteScale) || cash;
+  held.clear();
+  heldRaw.clear();
+  costBasis.clear();
+  for (const pos of raw.positions ?? []) {
+    if (!pos || typeof pos.symbol !== "string") continue;
+    const sym = pos.symbol;
+    const qty = scaled(pos.qty, qtyScale.get(sym) ?? 0);
+    held.set(sym, qty);
+    try {
+      heldRaw.set(sym, BigInt(pos.qty));
+    } catch {
+      heldRaw.set(sym, 0n);
     }
+    const costUsd = scaled(pos.cost_quote_units, quoteScale);
+    if (qty > 0 && costUsd > 0) costBasis.set(sym, costUsd / qty);
   }
 }
 
@@ -120,7 +140,7 @@ function momentumScore(closes: number[]): number | null {
 
 function targetWeights(): Map<string, number> {
   const scored: Array<{ sym: string; score: number }> = [];
-  for (const sym of SYMBOLS) {
+  for (const sym of symbols) {
     const closes = history.get(sym);
     if (!closes || closes.length < 8) continue;
     if (barIndex < (cooldownUntil.get(sym) ?? 0)) continue;
@@ -135,8 +155,8 @@ function targetWeights(): Map<string, number> {
   if (picks.length === 0) {
     // Nothing trends up: keep a small liquid probe rather than full cash,
     // so a broad recovery is not missed entirely.
-    targets.set("SOL", 0.18);
-    targets.set("WETH", 0.1);
+    if (symbols.includes("SOL")) targets.set("SOL", 0.18);
+    if (symbols.includes("WETH")) targets.set("WETH", 0.1);
     return targets;
   }
   const totalScore = picks.reduce((s, p) => s + p.score, 0);
@@ -144,7 +164,7 @@ function targetWeights(): Map<string, number> {
   // a lone riser in a falling market gets a smaller book than a broad rally.
   let above = 0;
   let seen = 0;
-  for (const sym of SYMBOLS) {
+  for (const sym of symbols) {
     const closes = history.get(sym);
     if (!closes || closes.length < 8) continue;
     seen += 1;
@@ -159,8 +179,35 @@ function targetWeights(): Map<string, number> {
   return targets;
 }
 
-function decide(): Order[] {
+function buyOrder(sym: string, usd: number): Order {
+  const units = BigInt(Math.max(0, Math.floor(usd * 10 ** quoteScale)));
+  return {
+    side: "buy",
+    client_id: `o${nextClientId++}`,
+    symbol: sym,
+    notional_quote_units: units.toString(),
+    max_slippage_bps: MAX_SLIPPAGE_BPS,
+  };
+}
+
+function sellOrder(sym: string, qtyUnits: number): Order | null {
+  const scale = qtyScale.get(sym) ?? 0;
+  let raw = BigInt(Math.max(0, Math.floor(qtyUnits * 10 ** scale)));
+  const cap = heldRaw.get(sym) ?? 0n;
+  if (raw > cap) raw = cap; // never sell more than the account holds
+  if (raw <= 0n) return null;
+  return {
+    side: "sell",
+    client_id: `o${nextClientId++}`,
+    symbol: sym,
+    qty: raw.toString(),
+    max_slippage_bps: MAX_SLIPPAGE_BPS,
+  };
+}
+
+function decide(seq: number): Order[] {
   barIndex += 1;
+  if (seq < warmupBars) return []; // warm-up orders are rejected; just learn
   const orders: Order[] = [];
   const price = (sym: string): number => {
     const closes = history.get(sym);
@@ -174,7 +221,8 @@ function decide(): Order[] {
     const cost = costBasis.get(sym) ?? 0;
     const p = price(sym);
     if (cost > 0 && p > 0 && p < cost * (1 - STOP_LOSS)) {
-      orders.push({ symbol: sym, side: "sell", qty });
+      const order = sellOrder(sym, qty);
+      if (order) orders.push(order);
       stopped.add(sym);
       cooldownUntil.set(sym, barIndex + COOLDOWN_BARS);
     }
@@ -195,9 +243,11 @@ function decide(): Order[] {
     for (const [sym, w] of targets) targets.set(sym, w * brake);
   }
 
-  // Sells first so buys can reuse the freed cash at the next open.
+  // Sells first so buys can reuse the freed cash at the next open. A buy is
+  // also capped by the cash actually on hand (sell proceeds land later).
   const buys: Order[] = [];
-  for (const sym of SYMBOLS) {
+  let cashLeft = cash;
+  for (const sym of symbols) {
     if (stopped.has(sym)) continue;
     const p = price(sym);
     if (p <= 0) continue;
@@ -205,11 +255,14 @@ function decide(): Order[] {
     const heldUsd = (held.get(sym) ?? 0) * p;
     const deltaUsd = targetUsd - heldUsd;
     if (Math.abs(deltaUsd) < Math.max(MIN_TRADE_USD, 0.02 * equityNow)) continue;
-    const qty = Math.abs(deltaUsd) / p;
     if (deltaUsd < 0) {
-      orders.push({ symbol: sym, side: "sell", qty });
+      const order = sellOrder(sym, Math.abs(deltaUsd) / p);
+      if (order) orders.push(order);
     } else {
-      buys.push({ symbol: sym, side: "buy", qty });
+      const spend = Math.min(deltaUsd, cashLeft);
+      if (spend < MIN_TRADE_USD) continue;
+      cashLeft -= spend;
+      buys.push(buyOrder(sym, spend));
     }
   }
   return orders.concat(buys);
@@ -226,16 +279,18 @@ function main(): void {
     } catch {
       return;
     }
-    const type = String(msg.type ?? msg.kind ?? "");
-    if (type === "hello") {
-      ingestAccount(msg.account ?? msg);
+    if (msg.type === "hello") {
+      ingestHello(msg);
       return; // hello is not answered; batches are
     }
-    if (type === "done" || type === "end") return;
-    ingestBars(msg.bars ?? msg.candles ?? msg.market);
-    ingestAccount(msg.account ?? msg.portfolio);
-    const orders = decide();
-    process.stdout.write(JSON.stringify({ orders }) + "\n");
+    if (msg.type === "done") return;
+    if (msg.type !== "batch") return;
+    ingestBars(msg.bars);
+    ingestAccount(msg.account);
+    const orders = decide(Number(msg.seq ?? 0));
+    process.stdout.write(
+      JSON.stringify({ type: "reply", seq: msg.seq, orders }) + "\n",
+    );
   });
 }
 
